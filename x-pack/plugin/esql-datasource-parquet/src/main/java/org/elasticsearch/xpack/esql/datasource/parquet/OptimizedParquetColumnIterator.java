@@ -168,6 +168,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
     private final ColumnInfo[] columnInfos;
+    /** One per {@code NESTED_ANY} the pushdown took; each says which rows of the row group being read it keeps. */
+    private final List<NestedQueryFilter> nestedFilters;
     private final PreloadedRowGroupMetadata preloadedMetadata;
     private final StorageObject storageObject;
     private final ParquetStorageObjectAdapter adapter;
@@ -536,6 +538,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         long[] rowGroupFirstRowGlobalOverride,
         CompressionCodecFactory codecFactory,
         ParquetPushedExpressions pushedExpressions,
+        List<NestedQueryFilter> nestedFilters,
         FilterPredicate triviallyPassesPredicate,
         Set<ColumnPath> triviallyPassesTemporalBoundsColumns,
         Set<ColumnPath> triviallyPassesNonNegativeLongColumns,
@@ -601,6 +604,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.codecFactory = codecFactory;
         this.counters = counters;
         this.pushedExpressions = pushedExpressions;
+        this.nestedFilters = nestedFilters;
         this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions);
         this.recordsDictionaryIds = markColumns(
             attributes,
@@ -614,7 +618,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
         // Staged scalar casts report failures in compacted survivor coordinates.
         // Keep staging disabled for skip_row, which needs failed positions in source coordinates.
-        if (rowDropHelper == null && pushedExpressions != null && pushedExpressions.expressions().size() > 1) {
+        if (rowDropHelper == null && pushedExpressions != null && pushedExpressions.expressions().size() > 1 && nestedFilters.isEmpty()) {
             this.evalStages = buildEvalStages(attributes, columnInfos, isPredicateColumn, pushedExpressions);
         } else {
             this.evalStages = List.of();
@@ -632,7 +636,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.dictionaryBitmaps = lateMaterialization ? new IntegerDictionaryIds.RowGroupMemo() : null;
         // Caller supplies null when late materialization is off; defensively also drop it here so
         // the trivially-passes check is gated by a single condition below.
-        this.triviallyPassesPredicate = lateMaterialization ? triviallyPassesPredicate : null;
+        // A row group whose rows all pass the pushed expressions still has to answer the NESTED_ANY predicates.
+        this.triviallyPassesPredicate = lateMaterialization && nestedFilters.isEmpty() ? triviallyPassesPredicate : null;
         this.triviallyPassesTemporalBoundsColumns = this.triviallyPassesPredicate != null && triviallyPassesTemporalBoundsColumns != null
             ? triviallyPassesTemporalBoundsColumns
             : Set.of();
@@ -641,19 +646,28 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             : Set.of();
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
+        for (NestedQueryFilter nested : nestedFilters) {
+            if (nested.plan() != null) {
+                this.projectedColumnPaths.addAll(nested.plan().leafPaths());
+            }
+        }
         this.listColumnPaths = buildListColumnPaths(columnInfos);
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
-        this.useTwoPhase = shouldUseTwoPhase(
-            lateMaterialization,
-            storageObject,
-            columnInfos,
-            reader.getRowGroups(),
-            projectedColumnPaths,
-            predicateColumnPaths,
-            projectionOnlyColumnPaths,
-            fileLocation
-        );
+        // Two-phase splits a row group's batches over two page stores; the elements are read from one store, in one pass.
+        this.useTwoPhase = nestedFilters.isEmpty()
+            && shouldUseTwoPhase(
+                lateMaterialization,
+                storageObject,
+                columnInfos,
+                reader.getRowGroups(),
+                projectedColumnPaths,
+                predicateColumnPaths,
+                projectionOnlyColumnPaths,
+                fileLocation
+            );
+        assert nestedFilters.isEmpty() || (lateMaterialization && stagedPredicateEval == false && useTwoPhase == false)
+            : "a pushed NESTED_ANY is answered on the single-phase late-materialization path alone";
         this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
@@ -3869,6 +3883,35 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
+    /**
+     * Reads the elements of every pushed {@code NESTED_ANY} over the whole row group, so that each batch of it only has to
+     * look its rows up. Page skipping is off while one is pushed, so a row group's rows are read in one run from its first.
+     */
+    private void startNestedFilters() {
+        if (nestedFilters.isEmpty()) {
+            return;
+        }
+        List<BlockMetaData> blocks = reader.getRowGroups();
+        long rowsBeforeGroup = 0;
+        for (int i = 0; i < rowGroupOrdinal; i++) {
+            rowsBeforeGroup += blocks.get(i).getRowCount();
+        }
+        for (NestedQueryFilter nested : nestedFilters) {
+            nested.startRowGroup(rowGroup, rowGroupOrdinal, rowGroup.getRowCount(), rowsBeforeGroup, coercionWarnings(), warningSink);
+        }
+    }
+
+    /** Clears the batch positions whose row no pushed {@code NESTED_ANY} keeps. */
+    private void retainNestedMatches(int firstRowOfBatchInRG, int rowsToRead, WordMask mask) {
+        for (NestedQueryFilter nested : nestedFilters) {
+            for (int row = 0; row < rowsToRead; row++) {
+                if (mask.get(row) && nested.keeps(firstRowOfBatchInRG + row) == false) {
+                    mask.clear(row);
+                }
+            }
+        }
+    }
+
     private void initColumnReaders(RowRanges currentRowRanges) {
         // Close any readers from the previous row group before discarding the array — each reader
         // holds a ref-counted BytesRefVector (the cached dictionary) that must be released here.
@@ -3878,6 +3921,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         columnReaders = null;
         listColumnReaders = null;
         validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
+        startNestedFilters();
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
@@ -4912,6 +4956,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     survivorMask,
                     dictionaryBitmapsForCurrentRowGroup()
                 );
+                if (nestedFilters.isEmpty() == false) {
+                    if (mask == null) {
+                        survivorMask.setAll(rowsToRead);
+                        mask = survivorMask;
+                    }
+                    retainNestedMatches(firstRowOfBatchInRG, rowsToRead, mask);
+                }
 
                 int count = rowsToRead;
                 int[] pos = null;
